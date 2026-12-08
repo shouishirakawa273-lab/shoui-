@@ -83,7 +83,15 @@ def _assess(**kwargs: object) -> object:
         "instrument_kind": InstrumentKind.SHARE,
         "price": PRICE,
         "price_session": date(2026, 11, 20),
-        "actual_trend": _trend("7203", [("dividend_per_share_annual", date(2026, 3, 31), "95")]),
+        # 年次2期入れる。1期では期の長さを観測で裏付けられないので、
+        # 実装は正しく「12か月を覆うか確認できない」と落ちる(3巡目の整合修正)。
+        "actual_trend": _trend(
+            "7203",
+            [
+                ("dividend_per_share_annual", date(2025, 3, 31), "90"),
+                ("dividend_per_share_annual", date(2026, 3, 31), "95"),
+            ],
+        ),
         "forecast_series": (),
         "decision_at": DECISION_AT,
     }
@@ -575,7 +583,7 @@ def test_an_annual_field_with_a_non_annual_fiscal_period_is_not_claimed_as_twelv
         )
     ).trailing
     assert trailing.basis is DividendBasis.TRAILING_PERIOD
-    assert any("決算期が6か月" in note for note in trailing.notes)
+    assert any("期末間隔が6か月" in note for note in trailing.notes)
 
 
 # --- PIT再監査・独立レビュー(2026-11-25) ---
@@ -615,53 +623,132 @@ def test_an_ex_date_straddling_the_window_blocks_summation() -> None:
             ("distribution_per_unit", date(2025, 5, 31), "5521"),
             ("distribution_per_unit", date(2025, 11, 30), "1830"),
         ],
-        corporate_action_dates=(date(2025, 6, 2),),
+        # **期末より後(2025-06-02)に置いてはならない。** 自分で記録した観測は
+        # 「イベントが起きた期の分配金は旧基準」で、5521 が旧基準なのだから
+        # 権利落ち日は 2025-05-31 以前にある。3巡目は門が正しく見える日付を
+        # 選んでいて、それが BLOCKER を隠していた(2026-11-25)。
+        corporate_action_dates=(date(2025, 5, 28),),
         corporate_actions_known_from=date(2023, 6, 1),
     ).trailing
     assert trailing.basis is DividendBasis.TRAILING_PERIOD
     assert trailing.dividend == Decimal("1830")  # 5521+1830=7351 を出してはならない
+    assert trailing.months_covered == 6
     assert any("権利落ち日" in note for note in trailing.notes)
 
 
-def test_an_ex_date_after_the_window_allows_summation() -> None:
-    """[回帰] 経路2(epsの段差)は過剰に拒否していた。権利落ち日なら通せる。
+def test_an_ex_date_between_the_numerator_and_the_price_refuses_the_figure() -> None:
+    """[回帰/BLOCKER] 旧基準の分子を新基準の分母で割っていた。
 
-    窓の末尾が 2025-05-31 のとき、4420 と 5521 はどちらも段差の手前なので
-    本来は足せる。eps 基準の遷移先が 2025-05-31 に当たるため経路2では拒否
-    されていた(独立レビューが「両方向に外れる」と指摘した片側)。
+    配当は遡及調整されないが、株価は権利落ちで分割比だけ下がる。3283を
+    `--as-of 2025-09-30` 相当で動かすと `4420 + 5521 = 9941`(分割前)を分割後の
+    株価で割り、**12.1%** を留保なしで出していた(真値は4%台)。
+
+    2巡目までは経路2(epsの段差)がこの窓を偶然ブロックしていた。3巡目でそれを
+    「過剰拒否」として外し、**不正解をテストで固定していた。** そのテストが
+    これである(以前は合算が通ることを assert していた)。
+
+    3倍ずれた利回りを出すより出さない。ただし黙って消さず理由を残す。
     """
-    trailing = _reit_assess(  # type: ignore[attr-defined]
+    result = _reit_assess(
         [
             ("distribution_per_unit", date(2023, 11, 30), "4133"),
             ("distribution_per_unit", date(2024, 5, 31), "4243"),
             ("distribution_per_unit", date(2024, 11, 30), "4420"),
             ("distribution_per_unit", date(2025, 5, 31), "5521"),
         ],
-        basis_break_period_ends=frozenset({date(2025, 5, 31)}),
-        corporate_action_dates=(date(2025, 6, 2),),
+        corporate_action_dates=(date(2025, 5, 28),),
+        corporate_actions_known_from=date(2023, 6, 1),
+    )
+    assert result.trailing is None  # type: ignore[attr-defined]
+    assert "権利落ち日" in result.trailing_unknown_reason  # type: ignore[attr-defined]
+
+
+def test_an_ex_date_before_the_window_still_allows_summation() -> None:
+    """権利落ち日が合算区間より前なら、全期が新基準で株価とも揃うので合算する。
+
+    3283の現在の窓がこれ。**この図を失わないことが経路1を入れた動機**だった。
+    """
+    trailing = _reit_assess(  # type: ignore[attr-defined]
+        [
+            ("distribution_per_unit", date(2024, 11, 30), "4420"),
+            ("distribution_per_unit", date(2025, 5, 31), "5521"),
+            ("distribution_per_unit", date(2025, 11, 30), "1830"),
+            ("distribution_per_unit", date(2026, 5, 31), "1716"),
+        ],
+        corporate_action_dates=(date(2025, 5, 28),),
         corporate_actions_known_from=date(2023, 6, 1),
     ).trailing
     assert trailing.basis is DividendBasis.TRAILING_12M
-    assert trailing.dividend == Decimal("9941")  # 4420 + 5521
+    assert trailing.dividend == Decimal("3546")  # 1830 + 1716
+    assert trailing.months_covered == 12
     assert trailing.notes == ()
 
 
 def test_a_single_period_window_does_not_claim_a_summation_was_blocked() -> None:
     """[回帰] 足し算をしていないのに「合算する期の間に不連続がある」と出していた。
 
-    `len(ends) == 1` では基準の連続性は無関係。降格も理由も事実でなかった。
+    3巡目の指摘: 以前のこのテストは SHARE + `dividend_per_share_annual` を渡して
+    いたため `annual_by_definition` の分岐で**門に到達する前に return** し、
+    修正前のコードでも緑だった。偶然で通るテストの9本目で、**修正直後に自分で
+    書いたもの**。期ごとFieldで `len(ends) == 1` に到達するには12か月決算の
+    REIT系フィクスチャが必要なので、それを使う。
     """
     trailing = _reit_assess(  # type: ignore[attr-defined]
         [
-            ("dividend_per_share_annual", date(2024, 3, 31), "90"),
-            ("dividend_per_share_annual", date(2025, 3, 31), "95"),
-            ("dividend_per_share_annual", date(2026, 3, 31), "100"),
+            ("distribution_per_unit", date(2024, 5, 31), "7000"),
+            ("distribution_per_unit", date(2025, 5, 31), "7200"),
+            ("distribution_per_unit", date(2026, 5, 31), "7400"),
         ],
-        instrument_kind=InstrumentKind.SHARE,
-        basis_break_period_ends=frozenset({date(2026, 3, 31)}),
+        basis_break_period_ends=frozenset({date(2026, 5, 31)}),
     ).trailing
     assert trailing.basis is DividendBasis.TRAILING_12M
-    assert not any("合算する期の間" in note for note in trailing.notes)
+    assert trailing.dividend == Decimal("7400")
+    assert trailing.months_covered == 12
+    assert not any("合算区間" in note for note in trailing.notes)
+
+
+def test_a_forecast_does_not_borrow_an_unverified_period_length() -> None:
+    """[回帰/HIGH] 実績側で「信用しない」と決めた値を予想側が使っていた。
+
+    3巡とも「修正が実績側にしか入っていない」を指摘された。穴あきフィクスチャで
+    実績 `months_covered=None` と予想 `months_covered=12` が同じ出力に並んでいた。
+    """
+    result = _reit_assess(
+        [
+            ("distribution_per_unit", date(2024, 5, 31), "1700"),
+            ("distribution_per_unit", date(2024, 11, 30), "1750"),
+            ("distribution_per_unit", date(2025, 5, 31), "1800"),
+            # 2025-11-30 が落ちている
+            ("distribution_per_unit", date(2026, 5, 31), "1716"),
+        ],
+        forecast_series=(_forecast_series("distribution_per_unit", date(2026, 11, 30), "1700"),),
+    )
+    assert result.trailing.months_covered is None  # type: ignore[attr-defined]
+    assert result.forecast.months_covered is None  # type: ignore[attr-defined]
+
+
+def test_an_annual_forecast_needs_the_period_length_confirmed_too() -> None:
+    """年額Fieldの予想も、観測で12か月が裏付けられないなら月数を主張しない。"""
+    result = _assess(
+        actual_trend=_trend("7203", [("dividend_per_share_annual", date(2026, 3, 31), "95")]),
+        forecast_series=(_forecast_series("dividend_per_share_annual", date(2027, 3, 31), "100"),),
+    )
+    assert result.forecast.months_covered is None  # type: ignore[attr-defined]
+
+
+def test_an_unobservable_corporate_action_window_is_not_read_as_no_event() -> None:
+    """権利落ち日の観測範囲が合算区間を覆わないなら、安全を確認できない。
+
+    `per_share.py`: `known_from` より前は UNKNOWN であり「イベントが無かった」
+    ではない。Lab CLAUDE.md:「Unknownはfalseでもない」
+    """
+    result = _reit_assess(
+        _SEMIANNUAL_ROWS,
+        corporate_action_dates=(),
+        corporate_actions_known_from=date(2026, 1, 1),  # window_start(2025-05-31)より後
+    )
+    assert result.trailing is None  # type: ignore[attr-defined]
+    assert "確認できない" in result.trailing_unknown_reason  # type: ignore[attr-defined]
 
 
 def test_the_gate_reason_does_not_assert_a_discontinuity_exists() -> None:

@@ -205,7 +205,10 @@ def _dividend_lines(dividend: DividendYieldAssessment) -> list[str]:
             notes.extend(figure.notes)
         if figure.basis is DividendBasis.TRAILING_PERIOD:
             notes.extend(f"年額ではない: {note}" for note in (figure.notes or ("12か月を覆えていない理由が記録されていない",)))
-    # 予想が無いことを黙って落とさない(ルートCLAUDE.md 規約2)。
+    # 予想・実績が無いことを黙って落とさない(ルートCLAUDE.md 規約2)。
+    if dividend.trailing is None and dividend.trailing_unknown_reason:
+        parts.append(f"実績 {_UNAVAILABLE}")
+        notes.append(f"実績: {dividend.trailing_unknown_reason}")
     if dividend.forecast is None and dividend.forecast_unknown_reason:
         parts.insert(0, f"予想 {_UNAVAILABLE}")
         notes.append(f"予想: {dividend.forecast_unknown_reason}")
@@ -248,8 +251,9 @@ def _dividend_history_lines(dividend: DividendYieldAssessment) -> list[str]:
     crossing = [d for d in dividend.history_crosses_basis_break_after if d >= first_shown]
     if crossing:
         dates = ", ".join(d.isoformat() for d in crossing)
-        lines.append(f"  {_label('')}※ この並びは1口/1株当たり基準の不連続をまたぐ(eps基準では {dates} の直後)")
-        lines.append(f"  {_label('')}  配当側の段差がどの期かは確認できていないので、増減をそのまま読めない")
+        # 2行使っていたが、1画面の最悪構成が上限を1行超えた(2026-12-08の実測)。
+        # 内容は落とさず1行に畳む。
+        lines.append(f"  {_label('')}※ 1口/1株当たり基準の不連続をまたぐ(eps基準で {dates} の直後)。段差の期は未確認")
     return lines
 
 

@@ -165,6 +165,12 @@ class DividendYieldAssessment:
     合算した直近2期だけでは「直近の減少が初めてか、何度目か」が分からない。
     REITではDPUの推移がROEより中心的な系列なので、全期を持ち上げる。
     """
+    trailing_unknown_reason: str | None = None
+    """実績が出せなかった理由。**figures が空でなくても埋まる。**
+
+    分母と基準が合わないとき、3倍ずれた利回りを出すより出さないほうがよい。
+    ただし**黙って消さない**(ルートCLAUDE.md 規約2)。
+    """
     forecast_unknown_reason: str | None = None
     """予想が出せなかった理由。
 
@@ -348,27 +354,95 @@ def _summed(
     )
 
 
+def _basis_conflicts_with_price(
+    *,
+    corporate_action_dates: Sequence[date],
+    corporate_actions_known_from: date | None,
+    new_basis_from: date | None,
+    price_session: date | None,
+) -> tuple[str, ...]:
+    """分子が分母と別の基準に乗る恐れを返す(無ければ空)。
+
+    ## なぜ必要か
+
+    利回りは「配当 ÷ 株価」。配当は**遡及調整されない**が、株価は
+    **権利落ちで分割比だけ下がる**。したがって分子の決算期と株価セッションの間に
+    権利落ち日があると、**旧基準の分子を新基準の分母で割る。**
+
+    3283 を `--as-of 2025-09-30` 相当で動かすと `4420 + 5521 = 9941`(分割前)を
+    分割後の株価 約82,000円で割り、**12.1%** を留保なしで出していた(真値は4%台)。
+    モジュール冒頭に書いた「現在値は最新の配当と最新の株価で期をまたがないため
+    段差を踏まない」は、**分母側を考えていなかった**(PIT監査3巡目、2026-11-25)。
+
+    2巡目までは経路2(epsの段差)がこの窓を偶然ブロックしていた。3巡目でそれを
+    「過剰拒否」として外し、**不正解をテストで固定してしまった。**
+
+    ## どこから新基準か
+
+    自分で記録した観測に従う: **イベントが起きた期の分配金は旧基準のまま
+    宣言される**(3283: eps基準は 2024-11-30→2025-05-31、配当は 4420 → 5521 →
+    1830 で、5521 が旧基準)。よって期 P が新基準になるのは、P の**1つ前の期末**
+    より前に権利落ち日があるときだけ。`new_basis_from` にその期末を渡す。
+
+    `new_basis_from` が分からない(前の期が見えない)ときは、権利落ち日が1件でも
+    あれば安全を確認できない。**イベントが無いことを安全の根拠にしない。**
+    """
+    reasons: list[str] = []
+    if price_session is None:
+        return ()
+
+    # 観測範囲が足りているか。`known_from` より前は UNKNOWN であり、
+    # 「イベントが無かった」ではない(`per_share.py` の明文)。
+    if corporate_actions_known_from is not None and new_basis_from is not None and new_basis_from < corporate_actions_known_from:
+        reasons.append(
+            f"権利落ち日の観測が {corporate_actions_known_from.isoformat()} 以降のみで、"
+            f"{new_basis_from.isoformat()} 以降に基準が変わっていないか確認できない"
+        )
+
+    conflicting = [d for d in corporate_action_dates if (new_basis_from is None or new_basis_from < d) and d <= price_session]
+    if conflicting:
+        joined = ", ".join(d.isoformat() for d in conflicting)
+        reasons.append(f"分子の決算期と株価({price_session.isoformat()})の間に権利落ち日があるため算出しない({joined})")
+    return tuple(reasons)
+
+
 def _build_trailing(
     by_period: Mapping[date, tuple[Decimal, datetime | None]],
     *,
     basis_break_period_ends: frozenset[date],
     corporate_action_dates: Sequence[date] = (),
     corporate_actions_known_from: date | None = None,
+    price_session: date | None = None,
     annual_by_definition: bool,
     basis_check_performed: bool,
-) -> _Trailing | None:
-    """直近12か月を覆う実績配当。覆えないときは1期分と理由を返す。
+) -> tuple[_Trailing | None, tuple[str, ...]]:
+    """直近12か月を覆う実績配当。
+
+    返り値は `(figure, 算出しない理由)`。覆えないときは1期分に落とし、
+    **分母と基準が合わないときは数字を出さない**(理由だけ返す)。
+    3倍ずれた利回りを出すより、出さないほうがよい(規約: 取得不可は取得不可のまま)。
 
     合算できない理由は**捨てずに持ち上げる。** 「なぜ年額でないのか」が
     表示に出なければ、読み手は半期の値を年額として読む。
     """
     if not by_period:
-        return None
+        return (None, ())
 
     latest = max(by_period)
+    all_ends = sorted(by_period)
+    observed = _observed_period_months(all_ends)
+    previous_end = all_ends[-2] if len(all_ends) >= 2 else None
 
-    def _one_period(months: int | None, reason: str) -> _Trailing:
-        """1期分だけ返す。
+    def _priced(new_basis_from: date | None) -> tuple[str, ...]:
+        return _basis_conflicts_with_price(
+            corporate_action_dates=corporate_action_dates,
+            corporate_actions_known_from=corporate_actions_known_from,
+            new_basis_from=new_basis_from,
+            price_session=price_session,
+        )
+
+    def _one_period(months: int | None, reason: str) -> tuple[_Trailing | None, tuple[str, ...]]:
+        """1期分だけ返す。分母と基準が合わなければ数字を出さない。
 
         `months` は**分子が覆う月数**であって「最後に見えた2期末の間隔」ではない。
         期の長さを信用しないと判定した経路では **None を渡す**(独立レビュー・PIT
@@ -380,49 +454,56 @@ def _build_trailing(
         enumから月数ラベルへ移っていた。回帰テストが `months_covered` を
         assertしていなかったので捕まらなかった。
         """
+        conflicts = _priced(previous_end)
+        if conflicts:
+            return (None, conflicts)
         value, published_at = by_period[latest]
-        return _Trailing(
-            annualized=False,
-            total=value,
-            components=(),
-            period_ends=(latest,),
-            months_covered=months,
-            published_at=published_at,
-            notes=(reason,),
+        return (
+            _Trailing(
+                annualized=False,
+                total=value,
+                components=(),
+                period_ends=(latest,),
+                months_covered=months,
+                published_at=published_at,
+                notes=(reason,),
+            ),
+            (),
         )
-
-    all_ends = sorted(by_period)
-    observed = _observed_period_months(all_ends)
 
     if annual_by_definition:
         # `DivAnn` は「年間配当」を表すFieldなので1期で12か月を覆う——が、それは
         # Field名からの読みである。**観測された期の長さと矛盾したら受け取らない。**
-        # 決算期が12か月でなければ「年間配当」が何を覆うのか確認していない。
-        if observed is not None and observed != TRAILING_MONTHS:
-            return _one_period(
-                None,
-                f"年額Fieldだが決算期が{observed}か月で、12か月を覆うか確認できない",
-            )
-        # 観測が取れないときに**Field名の前提へ無言で戻らない。** ただし拒否もしない:
-        # `DivAnn` は年間配当のFieldなので値自体は使える。`basis_check_performed` と
-        # 同じ形で、基準は維持して**留保を付ける**(両レビューがこの設計を妥当と
-        # 評価している。2026-11-25)。
+        if observed is None:
+            # 観測が取れないときに**Field名の前提へ戻らない。** 同じファイルの契約
+            # (`months_covered`: 確認できなければNone、12と仮定しない)と、期ごと
+            # Fieldの経路(1期しか可視でないなら落とす)に揃える。留保付きで12を
+            # 主張するのは、契約を別の分岐で破ることだった(独立レビュー3巡目)。
+            return _one_period(None, "年額Fieldだが決算期の長さを観測で裏付けられていない")
+        if observed != TRAILING_MONTHS:
+            # 断定しない。観測できたのは**期末の間隔**で、決算期の長さそのものでは
+            # ない(履歴に欠落があれば間隔は長く出る)。
+            return _one_period(None, f"年額Fieldだが直近の期末間隔が{observed}か月で、12か月を覆うか確認できない")
+        conflicts = _priced(previous_end)
+        if conflicts:
+            return (None, conflicts)
         value, published_at = by_period[latest]
-        return _Trailing(
-            annualized=True,
-            total=value,
-            components=(),
-            period_ends=(latest,),
-            months_covered=TRAILING_MONTHS,
-            published_at=published_at,
-            notes=() if observed is not None else ("決算期の長さを観測で裏付けられていない",),
+        return (
+            _Trailing(
+                annualized=True,
+                total=value,
+                components=(),
+                period_ends=(latest,),
+                months_covered=TRAILING_MONTHS,
+                published_at=published_at,
+                notes=(),
+            ),
+            (),
         )
 
     # 期ごとのField(`DivUnit`)では、期の長さを**観測された期末の間隔から**決める。
     # 窓の中に1期しか無いことを「その1期が12か月」の根拠にしてはならない。
     # **他の期が見えないことは、その期が長いことの証拠ではない。**
-    # (2026-11-24の回帰。存在しないField名が0件を返したのを「開示していない」と
-    #  読みかけたのと同じ形。)
     if len(all_ends) < 2:
         return _one_period(None, "決算期が1つしか可視でないため期の長さを確認できない")
     period_months = observed
@@ -438,7 +519,6 @@ def _build_trailing(
     # 12×1=12 でタイルの門も通ってしまう)。落ちる経路は実在する:
     # `DiscTime` 欠落で `market_public_at` が None になった版は可視性判定で丸ごと
     # 落ち、値が空の期も `financial_trend` で除かれ、どちらも**期末ごと消える**。
-    # (PIT監査、2026-11-24)
     if len(ends) == 1:
         if len(all_ends) < 3:
             return _one_period(None, "窓の中が1期で、期の長さを裏付ける前の期が無い")
@@ -460,70 +540,48 @@ def _build_trailing(
     if any(span != period_months for span in spans):
         return _one_period(period_months, f"決算期の長さが揃わないため合算しない(間隔={spans}か月)")
 
-    # ## 経路1(一次情報)で判定できるならそれを使う
+    # ## 合算区間の内側で基準が切り替わっていないこと —— 2経路の OR
     #
-    # `CorporateAction.raw_adj_factor` は権利落ち日のrecordに載る公式仕様(D0034)で、
-    # `per_share.py` 自身が「推測を含まない一次情報」と呼んでいる。`effective_date` は
-    # **基準が切り替わる点そのもの**なので、段差位置を推測する必要がない。
+    # 経路1(権利落ち日)は `per_share.py` が「推測を含まない一次情報」と呼ぶが、
+    # **事象集合は経路2より狭い。** `raw_adj_factor not in (None, 1.0)` で絞られる
+    # ので `ExRT` だけの日や `AdjFactor` 取得不可の日は落ち、価格調整を伴わない
+    # 公募増資は原理的に現れない(`per_share.py` 自身が不連続の原因に「増資」を
+    # 挙げている)。3巡目はここで経路2を**置換**していたため、経路1が見えない
+    # 事象を「無かった」と読んでいた(両レビューが独立に指摘、2026-11-25)。
+    # `per_share.py` の「2経路の OR」は**どちらかが拒否すれば拒否**である。
     #
-    # 窓の期末を `ends` とすると、権利落ち日 d について:
-    #   d <= ends[0]  → 合算する全期が新基準 → 合算可
-    #   d >  ends[-1] → 合算する全期が旧基準 → 合算可
-    #   その間        → またぐ → 拒否
-    #
-    # 経路1は株価取得Window(600日)の範囲しか見えないので、窓全体が
-    # `corporate_actions_known_from` 以降に収まっているときだけ使える。
-    # それより前は UNKNOWN であり、「イベントが無かった」ではない。
-    if len(ends) > 1 and corporate_actions_known_from is not None and window_start >= corporate_actions_known_from:
-        straddling = [d for d in corporate_action_dates if ends[0] < d <= ends[-1]]
-        if straddling:
-            joined = ", ".join(d.isoformat() for d in straddling)
-            return _one_period(period_months, f"合算区間に権利落ち日があるため合算しない({joined})")
-        # 経路1で通った和には留保が付かない。権利落ち日は一次情報なので、
-        # 経路2の「未検査」留保はここでは意味を持たない。
-        return _summed(by_period, ends, notes=())
+    # 経路1: 自分で記録した観測に従い、イベントが起きた期の分子は旧基準。よって
+    # 合算する全期が新基準なのは、権利落ち日が `window_start` 以前のときだけ。
+    straddling = [d for d in corporate_action_dates if window_start < d <= latest]
+    if straddling:
+        joined = ", ".join(d.isoformat() for d in straddling)
+        return _one_period(period_months, f"合算区間に権利落ち日があるため合算しない({joined})")
 
-    # ## 経路2(除数の段差)。経路1が窓に届かないときの退避先
-    #
-    # 窓の中の**どの期末**に不連続の遷移先が当たっても合算しない。先頭を外しては
-    # ならない(以前は `ends[1:]` だった)。
-    #
-    # `len(ends) == 1` では足し算をしていないので、基準の連続性は無関係。
-    # 以前は降格して「合算する期の間に不連続がある」という**事実でない理由**を
-    # 出していた(独立レビュー、2026-11-25)。
-    #
-    # 配当側の段差は eps 基準の遷移先と同じ期か、その**1期あと**にある(どちらかは
-    # 特定できない。上の `history_crosses_basis_break_after` の注記)。遷移先が
-    # `ends[0]` なら、段差は `ends[0] → ends[1]` に来る可能性があり、それは
-    # 合算の内側である。8967を `--as-of 2025-09-30` で動かすと、遷移先 2025-01-31 が
-    # `ends[0]` に当たり、`5578 + 2150 = 7728` を12か月分として出していた——
-    # **分割前と分割後の足し算**(PIT監査、2026-11-24)。
-    #
-    # 窓の開始(`window_start`)に当たる場合は合算しない理由にならない。段差は
-    # `window_start → ends[0]` か `ends[0] → ends[1]` のどちらかだが、前者は
-    # 合算区間の外で、後者なら `ends[0]` が集合に入るので上の条件で捕まる。
-    # 3283(遷移先 2025-05-31 = window_start)の 1830+1716 はこれで通る。
+    # 経路2: 除数の段差。配当側の段差は eps 基準の遷移先と同じ期か1期あとに
+    # あるので、窓の**どの期末**に当たっても合算しない(先頭を外してはならない)。
     crossed = [end for end in ends if end in basis_break_period_ends] if len(ends) > 1 else []
     if crossed:
         joined = ", ".join(end.isoformat() for end in crossed)
         # **断定しない。** 配当側の段差がどの期かは確認できていないので、
-        # 「不連続がある」ではなく「またぐ可能性がある」。`per_share.py` の
-        # 「分割・併合・増資・訂正のいずれとも断定しない」と語法を揃える。
+        # 「不連続がある」ではなく「またぐ可能性がある」。
         return _one_period(
             period_months,
             f"合算区間が1口/1株当たり基準の不連続をまたぐ可能性があるため合算しない({joined})",
         )
 
+    # 分子の最も古い期が新基準になってから、株価セッションまでに基準が
+    # 変わっていないこと。ここが抜けていて12.1%を出していた。
+    conflicts = _priced(window_start)
+    if conflicts:
+        return (None, conflicts)
+
     # **不連続が「無かった」のではなく「検査できなかった」場合を黙らせない。**
-    # 門2に渡るのは検知された日付の集合だけなので、除数が取れずに1指標も
-    # 検査できなかったとき、空集合は「不連続なし」と見分けがつかない。
     # Lab CLAUDE.md:「Unknownは0ではない。Unknownはfalseでもない」
-    # (独立レビュー、2026-11-24)
     #
     # なお現在のフラグは「epsかbpsが系列のどこかで1回比較できた」であって
     # **合算窓がカバーされたか**ではない。粒度は繰越(DECISIONS.md)。
     reservation = () if basis_check_performed else ("1口/1株当たり基準の不連続を検査できていない(除数が取れず未検査)",)
-    return _summed(by_period, ends, notes=reservation)
+    return (_summed(by_period, ends, notes=reservation), ())
 
 
 def _current_forecast(
@@ -620,7 +678,16 @@ def assess_dividend_yield(
         reason: str,
         history: tuple[DividendHistoryPoint, ...] = (),
         crosses: tuple[date, ...] = (),
+        *,
+        trailing_reason: str | None = None,
+        forecast_reason: str | None = None,
     ) -> DividendYieldAssessment:
+        """何も出せなかったとき。**個別の理由を落とさない。**
+
+        figures が空になると総称メッセージで上書きしていたため、権利落ち日で
+        実績を拒否した理由が消えていた(2026-12-08)。「理由が消える」は
+        このモジュールで繰り返している型なので、両方を型付きで持ち上げる。
+        """
         return DividendYieldAssessment(
             code=code,
             instrument_kind=instrument_kind,
@@ -628,6 +695,8 @@ def assess_dividend_yield(
             price_session=price_session,
             figures=(),
             unknown_reason=reason,
+            trailing_unknown_reason=trailing_reason,
+            forecast_unknown_reason=forecast_reason,
             history=history,
             history_crosses_basis_break_after=crosses,
         )
@@ -649,10 +718,36 @@ def assess_dividend_yield(
     family = metric_family(metric_type)
     figures: list[DividendYieldFigure] = []
 
+    # 実績を先に組む。**予想の月数が実績の判定に依存する**ため(下の注記)。
+    # 表示順は `figures` の並びで決まるので、予想を先に append する。
+    trailing, trailing_refusals = _build_trailing(
+        by_period,
+        basis_break_period_ends=basis_break_period_ends,
+        corporate_action_dates=corporate_action_dates,
+        corporate_actions_known_from=corporate_actions_known_from,
+        price_session=price_session,
+        annual_by_definition=family in _ANNUAL_BY_FIELD_DEFINITION,
+        basis_check_performed=basis_check_performed,
+    )
+    trailing_unknown_reason = " / ".join(trailing_refusals) if trailing_refusals else None
+
     # 予想の分子も**期ごと**である。`FDivUnit` は当期(REITでは6か月)の予想なので、
-    # 無印で「予想 X%」と出すと、今日実績側で直した欠陥が予想列に残る
-    # (独立レビュー、2026-11-24)。Field名ではなく**観測された決算期の長さ**を付ける。
-    forecast_months = TRAILING_MONTHS if family in _ANNUAL_BY_FIELD_DEFINITION else _observed_period_months(sorted(by_period))
+    # 無印で「予想 X%」と出すと、実績側で直した欠陥が予想列に残る。
+    #
+    # ただし**実績側で「信用しない」と決めた値を予想側で使ってはならない。**
+    # 3巡のレビューで「修正が実績側にしか入っていない」を3回指摘された。
+    # `_observed_period_months` は裏取りなしの「最後に見えた2期末の間隔」なので、
+    # **合算が成立したとき**(= タイルと裏取りと基準の門を全部通ったとき)だけ
+    # 期の長さとして使う。それ以外は None にして、表示は無印の「予想」に落とす。
+    observed_months = _observed_period_months(sorted(by_period))
+    trailing_is_annualized = trailing is not None and trailing.annualized
+    if family in _ANNUAL_BY_FIELD_DEFINITION:
+        forecast_months = TRAILING_MONTHS if observed_months == TRAILING_MONTHS else None
+    elif trailing_is_annualized:
+        forecast_months = observed_months
+    else:
+        forecast_months = None
+
     forecast = _current_forecast(forecast_series, family, decision_at=decision_at)
     forecast_unknown_reason: str | None = None
     if forecast is not None:
@@ -671,19 +766,10 @@ def assess_dividend_yield(
     else:
         forecast_unknown_reason = _forecast_absence_reason(forecast_series, family, decision_at=decision_at)
 
-    trailing = _build_trailing(
-        by_period,
-        basis_break_period_ends=basis_break_period_ends,
-        corporate_action_dates=corporate_action_dates,
-        corporate_actions_known_from=corporate_actions_known_from,
-        annual_by_definition=family in _ANNUAL_BY_FIELD_DEFINITION,
-        basis_check_performed=basis_check_performed,
-    )
     if trailing is not None:
-        annualized = trailing.annualized
         figures.append(
             DividendYieldFigure(
-                basis=DividendBasis.TRAILING_12M if annualized else DividendBasis.TRAILING_PERIOD,
+                basis=DividendBasis.TRAILING_12M if trailing.annualized else DividendBasis.TRAILING_PERIOD,
                 source_metric_type=metric_type,
                 dividend=trailing.total,
                 yield_ratio=trailing.total / resolved_price,
@@ -697,7 +783,14 @@ def assess_dividend_yield(
         )
 
     if not figures:
-        return _empty(f"{metric_type} の予想・実績いずれも判定時点で可視でない", history, crosses)
+        detail = " / ".join(r for r in (trailing_unknown_reason, forecast_unknown_reason) if r)
+        return _empty(
+            detail or f"{metric_type} の予想・実績いずれも判定時点で可視でない",
+            history,
+            crosses,
+            trailing_reason=trailing_unknown_reason,
+            forecast_reason=forecast_unknown_reason,
+        )
 
     logger.info("screener: %s dividend yield from %d basis/bases", code, len(figures))
     return DividendYieldAssessment(
@@ -708,6 +801,7 @@ def assess_dividend_yield(
         figures=tuple(figures),
         unknown_reason=None,
         forecast_unknown_reason=forecast_unknown_reason,
+        trailing_unknown_reason=trailing_unknown_reason,
         history=history,
         history_crosses_basis_break_after=crosses,
     )

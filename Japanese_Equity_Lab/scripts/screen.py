@@ -488,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
                     "price_session": (dividend.price_session.isoformat() if dividend.price_session else None),
                     "unknown_reason": dividend.unknown_reason,
                     "forecast_unknown_reason": dividend.forecast_unknown_reason,
+                    "trailing_unknown_reason": dividend.trailing_unknown_reason,
                     "figures": [
                         {
                             "basis": f.basis.value,

@@ -31,7 +31,7 @@ from lib.screener.financial_trend import AnnualObservation, FinancialTrend, Metr
 from lib.screener.forecast_revisions import ForecastRevisionSeries
 from lib.screener.instrument import InstrumentKind
 from lib.screener.per_share import PerShareBreak, PerShareComparability
-from lib.screener.render_text import render_entry, render_report
+from lib.screener.render_text import _display_width, render_entry, render_report
 from lib.screener.valuation_percentile import IndicatorPercentile, ValuationPercentiles
 
 AS_OF = datetime(2026, 11, 24, 15, 30, tzinfo=UTC)
@@ -135,6 +135,36 @@ def _dividend(*, figures: tuple[DividendYieldFigure, ...] | None = None) -> Divi
         price_session=date(2026, 11, 20),
         figures=figures,
         unknown_reason=None if figures else "株価が取得できないため算出できない",
+    )
+
+
+def _three_indicators() -> tuple[IndicatorPercentile, ...]:
+    """本番の `PERCENTILE_INDICATORS` は PER / FwdPER / PBR の3本。"""
+    base = _valuation().indicators
+    fwd = IndicatorPercentile(
+        indicator="FwdPER",
+        current_value=Decimal("10.93"),
+        percentile=Decimal("0.455"),
+        sample_size=2380,
+        excluded_non_positive=0,
+        excluded_missing=60,
+        first_session=date(2016, 11, 24),
+        last_session=date(2026, 11, 20),
+        unknown_reason=None,
+    )
+    return (base[0], fwd, *base[1:])
+
+
+def _combined_trend() -> FinancialTrend:
+    """ROEと営業利益の両方を載せた trend。本番の `TREND_METRIC_TYPES` の形。"""
+    roe = _trend(_REAL_ROE)
+    operating = _trend([(date(2026, 3, 31), "4800000000000", None)], metric_type="operating_profit")
+    return FinancialTrend(
+        code=CODE,
+        decision_at=AS_OF,
+        availability_semantics=AvailabilitySemantics.MARKET_PUBLIC_AT,
+        trends=roe.trends + operating.trends,
+        unmapped_metrics=(),
     )
 
 
@@ -396,9 +426,20 @@ def test_entry_with_every_warning_still_fits() -> None:
     assert len(lines) <= MAX_LINES_PER_ENTRY, f"{len(lines)}行は1画面に収まらない"
 
 
+MAX_CELLS_PER_LINE = 120
+"""1行の表示幅(セル)の上限。
+
+**文字数ではなくセル数で測る。** `len()` で測ると全角は1と数えられるので、
+全角80文字の注記(約160セル)が「80文字」として通る。このモジュールは
+ラベル列で一度その混同を直している(`_display_width`)ので、ガード側にも
+同じ尺度を使う(独立レビュー3巡目、2026-11-25)。
+"""
+
+
 def test_lines_are_not_absurdly_wide() -> None:
     for line in _render():
-        assert len(line) <= 110, f"{len(line)}文字は折り返す: {line!r}"
+        width = _display_width(line)
+        assert width <= MAX_CELLS_PER_LINE, f"{width}セルは折り返す: {line!r}"
 
 
 # --- レポート全体 ---
@@ -771,7 +812,7 @@ def test_distribution_history_warns_without_placing_the_break() -> None:
     assert "4420 5521 1830" in line
     assert "基準不連続" not in line
     assert any("不連続をまたぐ" in x and "2024-11-30" in x for x in rendered)
-    assert any("どの期かは確認できていない" in x for x in rendered)
+    assert any("段差の期は未確認" in x for x in rendered)
 
 
 def test_a_history_with_no_break_gets_no_warning() -> None:
@@ -987,6 +1028,12 @@ def test_the_worst_case_entry_still_fits_one_screen() -> None:
             _series("eps", date(2027, 3, 31), ["251.25", "272.17", "299.95"]),
             _series("sales", date(2027, 3, 31), ["1000000000000"]),
         ),
-        trend=_trend([(date(2026, 3, 31), "4800000000000", None)], metric_type="operating_profit"),
+        # 3巡目の指摘: 以前は operating_profit だけの trend を渡していたため
+        # `_roe_lines` が「ROE 取得不可」の1行になり、**ROEの最新+推移で2行**
+        # という本番の形を数えていなかった。両方載せる。
+        trend=_combined_trend(),
+        # 本番の `PERCENTILE_INDICATORS` は PER / FwdPER / PBR の3本。
+        # 以前は2本で、**1行足りなかった。**
+        valuation=_valuation(indicators=_three_indicators()),
     )
     assert len(lines) <= MAX_LINES_PER_ENTRY, "\n".join([f"{len(lines)}行", *lines])
